@@ -1,0 +1,301 @@
+# Live AWS Resource Discovery on the Dashboard
+
+Show real-time AWS resource inventory (EC2 instances, RDS databases, S3 buckets) and account info as beautiful cards on the **Dashboard page** — fetched using the user's stored AWS credentials.
+
+## User Review Required
+
+> [!IMPORTANT]
+> **Dashboard page redesign**: The current `/dashboard` page shows data from a **CUR CSV upload** (the upload flow). This plan **keeps that existing view intact** and adds a new "AWS Infrastructure" section **above** it. If no CUR report has been uploaded, the dashboard will still show the live resource cards (instead of showing "No Dashboard Data Available"). This way the dashboard is useful even without a CUR upload.
+
+> [!WARNING]
+> **No new credential setup needed**: This uses the exact same AWS keys that users already save on the Profile page (`user_credentials` table, Fernet-encrypted). The existing `aws_session.py → get_boto3_session(user_id)` helper handles decryption and session creation.
+
+## Open Questions
+
+1. **Multi-region scan?** Should I scan only the region from `.env` (`us-east-1`), or add a region picker at the top? Scanning multiple regions would be slower (~2-3 seconds per region). I'll default to single region with a picker.
+2. **Include terminated EC2 instances?** By default AWS returns recently terminated instances. I'll filter them out and only show `running`, `stopped`, `pending`, `stopping` states.
+3. **S3 bucket size?** Getting actual bucket size requires `cloudwatch.get_metric_statistics()` per bucket which is slow. I'll show bucket name + creation date + lifecycle rule count for now. Let me know if you want sizes too.
+
+## Proposed Changes
+
+### Architecture
+
+```mermaid
+sequenceDiagram
+    participant U as 👤 User
+    participant FE as 🖥 Dashboard (Next.js)
+    participant API as ⚙️ FastAPI Backend
+    participant DB as 🗄 cloudbuddy.db
+    participant AWS as ☁️ AWS APIs
+
+    U->>FE: Navigate to /dashboard
+    FE->>API: GET /api/resources/discover (JWT auth)
+    API->>DB: get_credentials(user_id) → decrypt keys
+    API->>AWS: ec2.describe_instances()
+    API->>AWS: rds.describe_db_instances()
+    API->>AWS: s3.list_buckets()
+    API->>AWS: sts.get_caller_identity()
+    AWS-->>API: Instance list, DB list, Bucket list, Account info
+    API-->>FE: JSON { account, ec2: [...], rds: [...], s3: [...] }
+    FE-->>U: Beautiful resource cards with status badges
+```
+
+---
+
+### Backend
+
+---
+
+#### [NEW] [resource_discovery.py](file:///c:/Users/ZASS/Downloads/cloud-buddy-project/cloud-buddy-project/backend/resource_discovery.py)
+
+A new module in the backend root (same level as `aws_session.py`) that discovers all live AWS resources for a user.
+
+**Functions:**
+
+- `discover_account(user_id, region)` → calls `sts.get_caller_identity()` → returns `{ account_id, arn, user_id_aws }`
+- `discover_ec2(user_id, region)` → calls `ec2.describe_instances()` → returns list of dicts:
+  ```python
+  {
+      "instance_id": "i-0abc123...",
+      "name": "MyWebServer",       # from Name tag
+      "state": "running",          # running | stopped | pending | stopping
+      "instance_type": "t3.micro",
+      "availability_zone": "us-east-1a",
+      "public_ip": "54.1.2.3",     # or null
+      "private_ip": "10.0.1.5",
+      "launch_time": "2025-01-15T...",
+      "platform": "Linux/UNIX",
+      "key_name": "my-key",
+      "vpc_id": "vpc-abc123",
+      "subnet_id": "subnet-abc123",
+      "security_groups": ["sg-abc123"],
+      "tags": {"Name": "...", "Env": "prod"}
+  }
+  ```
+- `discover_rds(user_id, region)` → calls `rds.describe_db_instances()` → returns list:
+  ```python
+  {
+      "db_identifier": "my-database",
+      "status": "available",        # available | stopped | starting | stopping
+      "engine": "mysql",
+      "engine_version": "8.0.35",
+      "instance_class": "db.t3.medium",
+      "allocated_storage_gb": 20,
+      "multi_az": false,
+      "endpoint": "my-database.abc123.us-east-1.rds.amazonaws.com",
+      "port": 3306,
+      "publicly_accessible": false,
+      "storage_encrypted": true
+  }
+  ```
+- `discover_s3(user_id, region)` → calls `s3.list_buckets()` + optionally `get_bucket_lifecycle_configuration()` per bucket → returns list:
+  ```python
+  {
+      "bucket_name": "my-app-logs",
+      "creation_date": "2024-06-01T...",
+      "region": "us-east-1",       # from get_bucket_location
+      "lifecycle_rules_count": 2
+  }
+  ```
+- `discover_all(user_id, region)` → calls all four above, returns combined dict
+
+Uses `aws_session.get_boto3_session(user_id, region)` which already handles credential decryption.
+
+Error handling: if credentials don't exist → raises `ValueError`; if AWS call fails → catches `ClientError` and returns partial results with error info.
+
+---
+
+#### [MODIFY] [main.py](file:///c:/Users/ZASS/Downloads/cloud-buddy-project/cloud-buddy-project/backend/main.py)
+
+Add one new endpoint:
+
+```python
+@app.get("/api/resources/discover")
+async def discover_resources(
+    region: str = Query(default="us-east-1"),
+    user: dict = Depends(get_current_user),
+):
+```
+
+- **Auth**: Uses existing `get_current_user` JWT dependency (same as all other `/api/*` endpoints)
+- **Logic**: Calls `resource_discovery.discover_all(user["id"], region)`
+- **Response shape**:
+  ```json
+  {
+    "account": { "account_id": "123456789012", "arn": "...", "user_id": "..." },
+    "region": "us-east-1",
+    "ec2_instances": [...],
+    "rds_instances": [...],
+    "s3_buckets": [...],
+    "summary": {
+      "total_ec2": 3,
+      "ec2_running": 2,
+      "ec2_stopped": 1,
+      "total_rds": 1,
+      "rds_available": 1,
+      "rds_stopped": 0,
+      "total_s3": 5
+    }
+  }
+  ```
+- **Error cases**: 404 if no credentials stored, 400 if AWS call fails with details
+
+No other existing endpoints are modified.
+
+---
+
+### Frontend
+
+---
+
+#### [MODIFY] [api.ts](file:///c:/Users/ZASS/Downloads/cloud-buddy-project/cloud-buddy-project/lib/api.ts)
+
+Add one new method to `apiClient` and the associated TypeScript interfaces:
+
+```typescript
+// New interfaces
+interface AWSAccount { account_id: string; arn: string; user_id: string }
+interface EC2Instance {
+  instance_id: string; name: string | null; state: string;
+  instance_type: string; availability_zone: string;
+  public_ip: string | null; private_ip: string; launch_time: string;
+  // ...
+}
+interface RDSInstance { ... }
+interface S3Bucket { ... }
+interface ResourceDiscovery {
+  account: AWSAccount; region: string;
+  ec2_instances: EC2Instance[]; rds_instances: RDSInstance[];
+  s3_buckets: S3Bucket[]; summary: { ... };
+}
+
+// New method
+async discoverResources(region = 'us-east-1'): Promise<ResourceDiscovery>
+```
+
+Sends `GET /api/resources/discover?region=...` with JWT auth header.
+
+---
+
+#### [MODIFY] [page.tsx](file:///c:/Users/ZASS/Downloads/cloud-buddy-project/cloud-buddy-project/app/dashboard/page.tsx)
+
+**This is the main UI change.** The dashboard page gets a new top section that shows live AWS resources. The existing CUR-based view remains below.
+
+**New page structure:**
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  Dashboard Header                        [Region ▾] [↻] │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐     │
+│  │ AWS Account  │ │  Region      │ │ IAM Identity │     │
+│  │ 1234-5678-90 │ │ us-east-1    │ │ arn:aws:...  │     │
+│  └──────────────┘ └──────────────┘ └──────────────┘     │
+│                                                         │
+│  ── EC2 Instances (3) ──────────────────────────────    │
+│  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐     │
+│  │ 🟢 WebServer │ │ 🟢 API-Prod  │ │ 🔴 Dev-Test  │     │
+│  │ i-0abc123... │ │ i-0def456... │ │ i-0ghi789... │     │
+│  │ t3.micro     │ │ t3.small     │ │ t2.micro     │     │
+│  │ us-east-1a   │ │ us-east-1b   │ │ us-east-1a   │     │
+│  │ 54.1.2.3     │ │ 54.4.5.6     │ │ —            │     │
+│  │ running      │ │ running      │ │ stopped      │     │
+│  └──────────────┘ └──────────────┘ └──────────────┘     │
+│                                                         │
+│  ── RDS Databases (1) ──────────────────────────────    │
+│  ┌──────────────────────────────────────────────────┐   │
+│  │ 🟢 production-db │ mysql 8.0 │ db.t3.medium     │   │
+│  │ available │ 20 GB │ us-east-1 │ endpoint: ...    │   │
+│  └──────────────────────────────────────────────────┘   │
+│                                                         │
+│  ── S3 Buckets (5) ─────────────────────────────────    │
+│  ┌────────────┐ ┌────────────┐ ┌────────────┐ ...       │
+│  │ 📦 logs    │ │ 📦 assets  │ │ 📦 backups │           │
+│  │ Created    │ │ Created    │ │ Created    │           │
+│  │ 2024-06    │ │ 2024-09    │ │ 2025-01    │           │
+│  │ 2 rules    │ │ 0 rules    │ │ 1 rule     │           │
+│  └────────────┘ └────────────┘ └────────────┘           │
+│                                                         │
+│  ═══════════════════════════════════════════════════     │
+│  (existing CUR-based dashboard content below, or        │
+│   "Upload CUR" / "Go to Analytics" prompt if no report) │
+└─────────────────────────────────────────────────────────┘
+```
+
+**Implementation details:**
+
+1. **On page load**: Check if user has credentials (`GET /api/credentials` — already exists) → if yes, call `GET /api/resources/discover` → show resource cards. If no credentials, show a friendly "Connect your AWS account on the Profile page" banner instead.
+
+2. **Account Info Row** (3 small stat cards):
+   - AWS Account ID (masked: `****-****-1234`)
+   - Current Region with a dropdown to switch
+   - IAM Identity (short ARN)
+
+3. **Summary Row** (3 stat cards with counts):
+   - `🖥 3 EC2 Instances` with sub-text "2 running, 1 stopped" — color-coded
+   - `🗄 1 RDS Database` with sub-text "1 available"
+   - `📦 5 S3 Buckets`
+
+4. **EC2 Section**: Grid of cards, each card shows:
+   - Status dot (🟢 green = running, 🔴 red = stopped, 🟡 amber = pending/stopping)
+   - Instance name (from Name tag) or "Unnamed"
+   - Instance ID (monospace, truncated with copy)
+   - Instance type badge (e.g. `t3.micro`)
+   - Availability zone
+   - Public IP (or "No public IP")
+   - Private IP
+   - Launch time (relative: "3 months ago")
+
+5. **RDS Section**: Cards showing:
+   - Status dot + DB identifier
+   - Engine + version badge (e.g. `MySQL 8.0`)
+   - Instance class
+   - Storage size
+   - Multi-AZ indicator
+   - Endpoint (truncated with copy)
+
+6. **S3 Section**: Compact cards showing:
+   - Bucket name
+   - Creation date
+   - Lifecycle rules count
+   - Region
+
+7. **Region switcher**: Dropdown at the top that re-fetches all data for the selected region. Defaults to `us-east-1`.
+
+8. **Refresh button**: Re-fetches discovery data on click.
+
+9. **Loading state**: Skeleton card placeholders while fetching.
+
+10. **No credentials state**: Clean prompt card: "Connect your AWS account to see your resources" with a button linking to `/profile`.
+
+---
+
+### No Files Deleted
+
+No existing files are deleted. The CUR-upload-based dashboard content remains as a secondary section.
+
+---
+
+## Verification Plan
+
+### Automated Tests
+1. Start backend: `cd backend && uvicorn main:app --port 8000 --reload`
+2. Start frontend: `npm run dev`
+3. Test the new endpoint directly:
+   ```bash
+   # With valid JWT token
+   curl -H "Authorization: Bearer <token>" "http://localhost:8000/api/resources/discover?region=us-east-1"
+   ```
+4. Verify response contains real EC2/RDS/S3 data from the AWS account
+
+### Manual Verification (Browser)
+1. Login → Profile → ensure AWS credentials are saved and tested ✅
+2. Navigate to `/dashboard`
+3. Verify: account info cards show correct AWS account ID
+4. Verify: EC2 cards match what's in the AWS Console
+5. Verify: RDS cards match the AWS Console
+6. Verify: S3 buckets match the AWS Console
+7. Test region switcher → should reload with different region's resources
+8. Test with no credentials → should show "Connect AWS" prompt
+9. Test with invalid credentials → should show error message
